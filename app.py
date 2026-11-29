@@ -3,6 +3,7 @@ import os
 import time
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import requests
@@ -10,193 +11,141 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 # ============================================================
-# PAGE CONFIG
+# SOLANA MEMECOIN PAPER-TRADING BOT
+# PAPER ONLY: no wallet, private keys, signing, or live orders.
 # ============================================================
-
-st.set_page_config(
-    page_title="Solana Paper Trading Bot",
-    page_icon="🪙",
-    layout="centered"
-)
 
 DB_PATH = os.environ.get("BOT_DB_PATH", "paper_bot.sqlite3")
 DEX = "https://api.dexscreener.com"
-
-# ============================================================
-# DEFAULT SETTINGS
-# ============================================================
+DB_LOCK = threading.RLock()
 
 DEFAULTS = {
     "starting_balance": 1000.0,
     "trade_size": 50.0,
     "max_positions": 2,
-
-    "take_profit": 20.0,
-    "stop_loss": 10.0,
+    "take_profit_pct": 20.0,
+    "stop_loss_pct": 10.0,
     "daily_loss_limit": 30.0,
-
     "min_liquidity": 20000.0,
-    "min_volume": 3000.0,
-    "min_buys": 5,
+    "min_volume_5m": 3000.0,
+    "min_buys_5m": 5,
     "min_buy_ratio": 50.0,
-    "min_price_change": 0.0,
-    "max_price_change": 100.0,
-    "max_token_age": 24.0,
-
+    "min_change_5m": 0.0,
+    "max_change_5m": 1000.0,
+    "max_token_age_hours": 24.0,
     "scan_interval": 30,
-    "slippage": 1.0,
-    "fee": 0.1,
-
+    "slippage_pct": 1.0,
+    "fee_pct": 0.1,
     "new_launches": True,
     "trending_tokens": True,
 }
 
-# ============================================================
-# DATABASE
-# ============================================================
 
+def now_utc():
+    return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
 def db():
-    conn = sqlite3.connect(
-        DB_PATH,
-        timeout=15,
-        check_same_thread=False
-    )
-    conn.row_factory = sqlite3.Row
-    return conn
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=30000")
+    con.execute("PRAGMA journal_mode=WAL")
+    try:
+        yield con
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
 
 
 def init_db():
-    with db() as con:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS account (
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                cash REAL NOT NULL,
-                realized_today REAL NOT NULL,
-                day TEXT NOT NULL
-            )
-        """)
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS positions (
-                address TEXT PRIMARY KEY,
-                symbol TEXT NOT NULL,
-                entry REAL NOT NULL,
-                quantity REAL NOT NULL,
-                cost REAL NOT NULL,
-                strategy TEXT NOT NULL,
-                opened_at TEXT NOT NULL
-            )
-        """)
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS trades (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                time TEXT NOT NULL,
-                action TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                address TEXT NOT NULL,
-                price REAL NOT NULL,
-                pnl REAL NOT NULL,
-                reason TEXT NOT NULL
-            )
-        """)
-
-        row = con.execute(
-            "SELECT * FROM account WHERE id=1"
-        ).fetchone()
-
+    with DB_LOCK, db() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS account (
+            id INTEGER PRIMARY KEY CHECK(id=1), cash REAL NOT NULL,
+            realized_today REAL NOT NULL, day TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS positions (
+            address TEXT PRIMARY KEY, symbol TEXT NOT NULL, entry REAL NOT NULL,
+            quantity REAL NOT NULL, cost REAL NOT NULL, strategy TEXT NOT NULL,
+            opened_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL,
+            action TEXT NOT NULL, symbol TEXT NOT NULL, address TEXT NOT NULL,
+            price REAL NOT NULL, pnl REAL NOT NULL, reason TEXT NOT NULL)""")
         today = datetime.now(timezone.utc).date().isoformat()
-
+        row = con.execute("SELECT * FROM account WHERE id=1").fetchone()
         if row is None:
-            con.execute("""
-                INSERT INTO account
-                (id,cash,realized_today,day)
-                VALUES(1,?,?,?)
-            """, (DEFAULTS["starting_balance"], 0.0, today))
-
+            con.execute(
+                "INSERT INTO account(id,cash,realized_today,day) VALUES(1,?,?,?)",
+                (DEFAULTS["starting_balance"], 0.0, today)
+            )
         elif row["day"] != today:
-            con.execute("""
-                UPDATE account
-                SET realized_today=0, day=?
-                WHERE id=1
-            """, (today,))
+            con.execute(
+                "UPDATE account SET realized_today=0, day=? WHERE id=1",
+                (today,)
+            )
 
-
-init_db()
-
-# ============================================================
-# API
-# ============================================================
 
 def api_get(path):
     response = requests.get(
         DEX + path,
         timeout=15,
-        headers={"User-Agent": "SolanaPaperBot/1.0"}
+        headers={"User-Agent": "SolanaPaperBot/2.0"}
     )
     response.raise_for_status()
     return response.json()
 
 
 def discover(settings):
-    candidates = {}
-
-    endpoints = []
+    found = {}
+    feeds = []
 
     if settings["new_launches"]:
-        endpoints.append(
-            ("/token-profiles/latest/v1", "new launch")
-        )
+        feeds.append(("/token-profiles/latest/v1", "new launch"))
 
     if settings["trending_tokens"]:
-        endpoints.append(
-            ("/token-boosts/top/v1", "trending")
-        )
+        feeds.append(("/token-boosts/top/v1", "trending"))
 
-    for path, strategy in endpoints:
+    for path, label in feeds:
         try:
             data = api_get(path)
-
             if isinstance(data, list):
                 for item in data:
                     if (
                         item.get("chainId") == "solana"
                         and item.get("tokenAddress")
                     ):
-                        candidates.setdefault(
-                            item["tokenAddress"],
-                            strategy
-                        )
-
+                        found.setdefault(item["tokenAddress"], label)
         except requests.RequestException:
             continue
 
-    return candidates
+    return found
 
 
 def fetch_pairs(addresses):
-    pairs = []
+    all_pairs = []
 
-    for i in range(0, len(addresses), 30):
-        batch = addresses[i:i + 30]
+    for start in range(0, len(addresses), 30):
+        batch = addresses[start:start + 30]
+
+        if not batch:
+            continue
 
         try:
             data = api_get(
                 "/tokens/v1/solana/" + ",".join(batch)
             )
-
             if isinstance(data, list):
-                pairs.extend(data)
-
+                all_pairs.extend(data)
         except requests.RequestException:
             continue
 
     best = {}
 
-    for pair in pairs:
-        address = (
-            pair.get("baseToken") or {}
-        ).get("address")
+    for pair in all_pairs:
+        address = (pair.get("baseToken") or {}).get("address")
 
         if not address:
             continue
@@ -206,45 +155,44 @@ def fetch_pairs(addresses):
                 (pair.get("liquidity") or {}).get("usd") or 0
             )
         except (TypeError, ValueError):
-            liquidity = 0
+            liquidity = 0.0
 
-        if (
-            address not in best
-            or liquidity > best[address][0]
-        ):
+        if address not in best or liquidity > best[address][0]:
             best[address] = (liquidity, pair)
 
     return {
-        address: pair
-        for address, (_, pair) in best.items()
+        address: item[1]
+        for address, item in best.items()
     }
 
 
-def metrics(pair):
-    price = float(pair.get("priceUsd") or 0)
+def safe_float(value, default=0.0):
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return default
 
-    liquidity = float(
-        (pair.get("liquidity") or {}).get("usd") or 0
+
+def get_metrics(pair):
+    price = safe_float(pair.get("priceUsd"))
+    liquidity = safe_float(
+        (pair.get("liquidity") or {}).get("usd")
+    )
+    volume = safe_float(
+        (pair.get("volume") or {}).get("m5")
+    )
+    change = safe_float(
+        (pair.get("priceChange") or {}).get("m5")
     )
 
-    volume = float(
-        (pair.get("volume") or {}).get("m5") or 0
-    )
-
-    change = float(
-        (pair.get("priceChange") or {}).get("m5") or 0
-    )
-
-    tx = (pair.get("txns") or {}).get("m5") or {}
-
-    buys = int(tx.get("buys") or 0)
-    sells = int(tx.get("sells") or 0)
-
+    txns = (pair.get("txns") or {}).get("m5") or {}
+    buys = int(safe_float(txns.get("buys")))
+    sells = int(safe_float(txns.get("sells")))
     total = buys + sells
 
     buy_ratio = (
-        buys / total * 100
-        if total > 0 else 0
+        buys / total * 100.0
+        if total else 0.0
     )
 
     created = pair.get("pairCreatedAt")
@@ -252,8 +200,8 @@ def metrics(pair):
 
     if created:
         age = max(
-            0,
-            (time.time() - float(created) / 1000) / 3600
+            0.0,
+            (time.time() - safe_float(created) / 1000.0) / 3600.0
         )
 
     return {
@@ -264,122 +212,107 @@ def metrics(pair):
         "buys": buys,
         "sells": sells,
         "buy_ratio": buy_ratio,
-        "age": age
+        "age": age,
     }
 
 
-# ============================================================
-# FILTERS
-# ============================================================
-
 def check_filters(pair, strategy, settings):
-    try:
-        data = metrics(pair)
-    except (ValueError, TypeError, AttributeError):
-        return False, ["Could not read market data"]
-
+    m = get_metrics(pair)
     reasons = []
 
-    if data["price"] <= 0:
-        reasons.append("Invalid price")
+    if m["price"] <= 0:
+        reasons.append("No valid price")
 
-    if data["liquidity"] < settings["min_liquidity"]:
-        reasons.append(
-            f"Liquidity below ${settings['min_liquidity']:,.0f}"
-        )
+    if m["liquidity"] < settings["min_liquidity"]:
+        reasons.append("Liquidity too low")
 
-    if data["volume"] < settings["min_volume"]:
-        reasons.append(
-            f"5m volume below ${settings['min_volume']:,.0f}"
-        )
+    if m["volume"] < settings["min_volume_5m"]:
+        reasons.append("5m volume too low")
 
-    if data["buys"] < settings["min_buys"]:
-        reasons.append(
-            f"5m buys below {settings['min_buys']}"
-        )
+    if m["buys"] < settings["min_buys_5m"]:
+        reasons.append("Not enough 5m buys")
 
-    if data["buy_ratio"] < settings["min_buy_ratio"]:
-        reasons.append(
-            f"Buy ratio below {settings['min_buy_ratio']:.1f}%"
-        )
+    if m["buy_ratio"] < settings["min_buy_ratio"]:
+        reasons.append("Buy ratio too low")
 
-    if data["change"] < settings["min_price_change"]:
-        reasons.append(
-            f"Price change below {settings['min_price_change']:.1f}%"
-        )
+    if m["change"] < settings["min_change_5m"]:
+        reasons.append("5m change below minimum")
 
-    if data["change"] > settings["max_price_change"]:
-        reasons.append(
-            f"Price change above {settings['max_price_change']:.1f}%"
-        )
+    if m["change"] > settings["max_change_5m"]:
+        reasons.append("5m change above maximum")
 
     if strategy == "new launch":
-        if data["age"] is None:
-            reasons.append("Token age unavailable")
-        elif data["age"] > settings["max_token_age"]:
-            reasons.append(
-                f"Token older than {settings['max_token_age']:.1f} hours"
-            )
+        if (
+            m["age"] is None
+            or m["age"] > settings["max_token_age_hours"]
+        ):
+            reasons.append("Token too old / age unavailable")
 
-    return len(reasons) == 0, reasons
+    return (
+        len(reasons) == 0,
+        "Passed all filters" if not reasons else ", ".join(reasons),
+        m
+    )
 
-
-# ============================================================
-# ACCOUNT HELPERS
-# ============================================================
 
 def get_account():
-    with db() as con:
+    with DB_LOCK, db() as con:
         return con.execute(
             "SELECT * FROM account WHERE id=1"
         ).fetchone()
 
 
 def get_positions():
-    with db() as con:
+    with DB_LOCK, db() as con:
         return con.execute(
             "SELECT * FROM positions ORDER BY opened_at DESC"
         ).fetchall()
 
 
-def get_trades():
-    with db() as con:
+def get_trades(limit=100):
+    with DB_LOCK, db() as con:
         return con.execute(
-            "SELECT * FROM trades ORDER BY id DESC LIMIT 100"
+            "SELECT * FROM trades ORDER BY id DESC LIMIT ?",
+            (limit,)
         ).fetchall()
 
 
-def reset_daily_if_needed(con):
+def daily_reset(con):
     today = datetime.now(timezone.utc).date().isoformat()
 
     row = con.execute(
         "SELECT day FROM account WHERE id=1"
     ).fetchone()
 
-    if row["day"] != today:
-        con.execute("""
-            UPDATE account
-            SET realized_today=0, day=?
-            WHERE id=1
-        """, (today,))
+    if row and row["day"] != today:
+        con.execute(
+            "UPDATE account SET realized_today=0, day=? WHERE id=1",
+            (today,)
+        )
 
-
-# ============================================================
-# PAPER BUY / SELL
-# ============================================================
 
 def paper_buy(address, pair, strategy, settings):
     symbol = (
-        pair.get("baseToken") or {}
-    ).get("symbol") or "UNKNOWN"
+        (pair.get("baseToken") or {}).get("symbol")
+        or "UNKNOWN"
+    )
 
-    price = float(pair.get("priceUsd") or 0)
+    market_price = safe_float(pair.get("priceUsd"))
 
-    if price <= 0:
-        return False
+    if market_price <= 0:
+        return False, "Invalid price"
 
-    with db() as con:
-        reset_daily_if_needed(con)
+    trade_size = float(settings["trade_size"])
+
+    fill = market_price * (
+        1.0 + float(settings["slippage_pct"]) / 100.0
+    )
+
+    fee = trade_size * float(settings["fee_pct"]) / 100.0
+    quantity = (trade_size - fee) / fill
+
+    with DB_LOCK, db() as con:
+        daily_reset(con)
 
         account = con.execute(
             "SELECT * FROM account WHERE id=1"
@@ -394,87 +327,74 @@ def paper_buy(address, pair, strategy, settings):
             (address,)
         ).fetchone()
 
-        amount = settings["trade_size"]
+        if exists:
+            return False, "Already holding"
 
-        if (
-            exists
-            or count >= settings["max_positions"]
-            or account["cash"] < amount
-        ):
-            return False
+        if count >= int(settings["max_positions"]):
+            return False, "Max positions reached"
 
-        fill = price * (
-            1 + settings["slippage"] / 100
-        )
-
-        fee = amount * (
-            settings["fee"] / 100
-        )
-
-        quantity = (amount - fee) / fill
+        if account["cash"] < trade_size:
+            return False, "Insufficient virtual cash"
 
         con.execute(
             "UPDATE account SET cash=cash-? WHERE id=1",
-            (amount,)
+            (trade_size,)
         )
 
         con.execute("""
             INSERT INTO positions(
                 address,symbol,entry,quantity,cost,strategy,opened_at
-            )
-            VALUES(?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?)
         """, (
             address,
             symbol,
             fill,
             quantity,
-            amount,
+            trade_size,
             strategy,
-            datetime.now(timezone.utc).isoformat()
+            now_utc()
         ))
 
         con.execute("""
             INSERT INTO trades(
                 time,action,symbol,address,price,pnl,reason
-            )
-            VALUES(?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?)
         """, (
-            datetime.now(timezone.utc).isoformat(),
+            now_utc(),
             "BUY",
             symbol,
             address,
             fill,
-            0,
-            "Paper entry: " + strategy
+            0.0,
+            "paper entry: " + strategy
         ))
 
-    return True
+    return True, "Paper buy opened"
 
 
 def paper_sell(address, market_price, reason, settings):
-    with db() as con:
-        reset_daily_if_needed(con)
+    if market_price <= 0:
+        return False
 
-        pos = con.execute(
+    with DB_LOCK, db() as con:
+        daily_reset(con)
+
+        position = con.execute(
             "SELECT * FROM positions WHERE address=?",
             (address,)
         ).fetchone()
 
-        if not pos:
-            return
+        if not position:
+            return False
 
         fill = market_price * (
-            1 - settings["slippage"] / 100
+            1.0 - float(settings["slippage_pct"]) / 100.0
         )
 
-        gross = pos["quantity"] * fill
-
-        fee = gross * (
-            settings["fee"] / 100
-        )
-
+        gross = position["quantity"] * fill
+        fee = gross * float(settings["fee_pct"]) / 100.0
         proceeds = gross - fee
-        pnl = proceeds - pos["cost"]
+        pnl = proceeds - position["cost"]
 
         con.execute("""
             UPDATE account
@@ -491,33 +411,84 @@ def paper_sell(address, market_price, reason, settings):
         con.execute("""
             INSERT INTO trades(
                 time,action,symbol,address,price,pnl,reason
-            )
-            VALUES(?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?)
         """, (
-            datetime.now(timezone.utc).isoformat(),
+            now_utc(),
             "SELL",
-            pos["symbol"],
+            position["symbol"],
             address,
             fill,
             pnl,
             reason
         ))
 
+    return True
 
-# ============================================================
-# BOT WORKER
-# ============================================================
+
+def portfolio(pair_map):
+    account = get_account()
+    positions = get_positions()
+    equity = float(account["cash"])
+    values = {}
+
+    for position in positions:
+        pair = pair_map.get(position["address"])
+
+        market_price = (
+            safe_float(pair.get("priceUsd"))
+            if pair else float(position["entry"])
+        )
+
+        if market_price <= 0:
+            market_price = float(position["entry"])
+
+        mark = float(position["quantity"]) * market_price
+        pnl = mark - float(position["cost"])
+        equity += mark
+
+        values[position["address"]] = (
+            market_price,
+            mark,
+            pnl
+        )
+
+    return account, positions, equity, values
+
 
 class BotWorker:
+    """Background scanner. Never reads Streamlit session_state."""
 
     def __init__(self):
         self.stop_event = threading.Event()
         self.thread = None
-        self.lock = threading.Lock()
+
+        self.lock = threading.RLock()
+        self.settings_lock = threading.RLock()
+
+        self.settings = DEFAULTS.copy()
         self.status = "Stopped"
         self.last_message = "Ready"
         self.last_scan = None
+        self.started_at = None
         self.last_rows = []
+
+    def set_settings(self, settings):
+        with self.settings_lock:
+            self.settings = settings.copy()
+
+    def settings_snapshot(self):
+        with self.settings_lock:
+            return self.settings.copy()
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "status": self.status,
+                "last_message": self.last_message,
+                "last_scan": self.last_scan,
+                "started_at": self.started_at,
+                "last_rows": list(self.last_rows),
+            }
 
     def start(self):
         with self.lock:
@@ -526,80 +497,81 @@ class BotWorker:
 
             self.stop_event.clear()
             self.status = "Running"
+            self.started_at = now_utc()
+            self.last_message = "Scanner starting..."
 
             self.thread = threading.Thread(
                 target=self.run,
                 daemon=True
             )
-
             self.thread.start()
 
     def stop(self):
         self.stop_event.set()
 
         with self.lock:
-            self.status = "Stopping"
+            if self.status == "Running":
+                self.status = "Stopping"
+
+            self.last_message = "Stop requested..."
 
     def run(self):
         while not self.stop_event.is_set():
-            settings = st.session_state.get(
-                "bot_settings",
-                DEFAULTS.copy()
-            )
+            settings = self.settings_snapshot()
 
             try:
                 candidates = discover(settings)
-
                 positions = get_positions()
 
-                addresses = list(candidates.keys())[:60]
+                addresses = list(candidates.keys())[:90]
 
-                addresses += [
-                    p["address"]
-                    for p in positions
-                    if p["address"] not in addresses
-                ]
+                for position in positions:
+                    if position["address"] not in addresses:
+                        addresses.append(position["address"])
 
                 pair_map = fetch_pairs(addresses)
+                rows = []
 
-                # Update existing positions first.
+                # Manage existing paper positions first.
                 for position in get_positions():
                     pair = pair_map.get(position["address"])
 
                     if not pair:
                         continue
 
-                    price = float(pair.get("priceUsd") or 0)
+                    market_price = safe_float(pair.get("priceUsd"))
 
-                    if price <= 0:
+                    if market_price <= 0:
                         continue
 
-                    change = (
-                        price / position["entry"] - 1
-                    ) * 100
+                    ret_pct = (
+                        (market_price - float(position["entry"]))
+                        / float(position["entry"])
+                        * 100.0
+                    )
 
-                    if change >= settings["take_profit"]:
+                    if ret_pct >= float(settings["take_profit_pct"]):
                         paper_sell(
                             position["address"],
-                            price,
-                            "Take profit",
+                            market_price,
+                            "take profit",
                             settings
                         )
 
-                    elif change <= -settings["stop_loss"]:
+                    elif ret_pct <= -float(settings["stop_loss_pct"]):
                         paper_sell(
                             position["address"],
-                            price,
-                            "Stop loss",
+                            market_price,
+                            "stop loss",
                             settings
                         )
 
                 account = get_account()
 
-                rows = []
-                bought = 0
-
-                if account["realized_today"] > -settings["daily_loss_limit"]:
+                if (
+                    float(account["realized_today"])
+                    > -float(settings["daily_loss_limit"])
+                ):
                     open_addresses = {
                         p["address"] for p in get_positions()
                     }
@@ -611,83 +583,99 @@ class BotWorker:
                         pair = pair_map.get(address)
 
                         if not pair:
+                            rows.append({
+                                "Token": address[:10] + "…",
+                                "Strategy": strategy,
+                                "Result": "No market pair",
+                                "Liquidity": 0,
+                                "5m Volume": 0,
+                                "5m Change %": 0,
+                                "Buys": 0,
+                                "Buy ratio %": 0
+                            })
                             continue
 
-                        passed, reasons = check_filters(
+                        passed, reason, m = check_filters(
                             pair,
                             strategy,
                             settings
                         )
 
-                        data = metrics(pair)
+                        result = reason
 
-                        status = "REJECTED"
+                        if passed and address in open_addresses:
+                            result = "Already holding"
 
-                        if address in open_addresses:
-                            reasons.append("Already holding")
                         elif passed:
-                            success = paper_buy(
+                            ok, result = paper_buy(
                                 address,
                                 pair,
                                 strategy,
                                 settings
                             )
 
-                            if success:
-                                bought += 1
+                            if ok:
                                 open_addresses.add(address)
-                                status = "BOUGHT"
-                            else:
-                                reasons.append(
-                                    "Could not open position"
-                                )
 
                         rows.append({
                             "Token": (
-                                pair.get("baseToken") or {}
-                            ).get("symbol", "UNKNOWN"),
-                            "Liquidity": data["liquidity"],
-                            "5m Volume": data["volume"],
-                            "5m Buys": data["buys"],
-                            "Buy Ratio": round(data["buy_ratio"], 1),
-                            "Price Change": round(data["change"], 2),
-                            "Status": status,
-                            "Reason": " | ".join(reasons)
+                                (pair.get("baseToken") or {}).get("symbol")
+                                or address[:10]
+                            ),
+                            "Strategy": strategy,
+                            "Result": result,
+                            "Liquidity": round(m["liquidity"], 2),
+                            "5m Volume": round(m["volume"], 2),
+                            "5m Change %": round(m["change"], 2),
+                            "Buys": m["buys"],
+                            "Buy ratio %": round(m["buy_ratio"], 1),
                         })
 
                 else:
                     rows.append({
-                        "Token": "DAILY LOSS LIMIT",
-                        "Status": "PAUSED",
-                        "Reason": "Daily loss limit reached"
+                        "Token": "—",
+                        "Strategy": "Risk control",
+                        "Result": (
+                            "Daily loss limit reached; "
+                            "new buys paused"
+                        ),
+                        "Liquidity": 0,
+                        "5m Volume": 0,
+                        "5m Change %": 0,
+                        "Buys": 0,
+                        "Buy ratio %": 0
                     })
 
                 with self.lock:
                     self.last_rows = rows
-                    self.last_scan = datetime.now(timezone.utc).isoformat()
+                    self.last_scan = now_utc()
                     self.last_message = (
-                        f"Found {len(candidates)} tokens | "
-                        f"{len(pair_map)} markets retrieved | "
-                        f"{bought} paper buys"
+                        f"Found {len(candidates)} candidates; "
+                        f"retrieved {len(pair_map)} markets; "
+                        f"evaluated {len(rows)} rows."
                     )
 
-            except Exception as error:
+            except Exception as exc:
                 with self.lock:
                     self.last_message = (
-                        f"Scanner error: {type(error).__name__}: {error}"
+                        f"Scan error: {type(exc).__name__}: {exc}"
                     )
 
             interval = max(
-                10,
-                int(settings["scan_interval"])
+                5,
+                int(settings.get("scan_interval", 30))
             )
 
+            # Short waits keep STOP responsive.
             for _ in range(interval * 2):
                 if self.stop_event.wait(0.5):
                     break
 
         with self.lock:
             self.status = "Stopped"
+            self.last_message = (
+                "Bot stopped. Paper positions and trade history are saved."
+            )
 
 
 @st.cache_resource
@@ -695,296 +683,407 @@ def worker_singleton():
     return BotWorker()
 
 
-worker = worker_singleton()
+# ============================================================
+# STREAMLIT DASHBOARD
+# ============================================================
 
-# ============================================================
-# SETTINGS PANEL
-# ============================================================
+st.set_page_config(
+    page_title="Solana Paper Bot",
+    page_icon="🪙",
+    layout="wide"
+)
+
+init_db()
+worker = worker_singleton()
 
 if "bot_settings" not in st.session_state:
     st.session_state.bot_settings = DEFAULTS.copy()
 
-settings = st.session_state.bot_settings.copy()
+worker.set_settings(st.session_state.bot_settings)
 
-st.title("🪙 Solana Memecoin Paper Bot")
+st.title("🪙 Solana Memecoin Paper-Trading Bot")
 
-st.warning(
-    "PAPER MODE ONLY. This bot does not connect a wallet "
-    "or make real blockchain transactions."
+st.caption(
+    "On-demand scanner • simulated trades only • "
+    "no wallet or real transactions"
 )
 
+st.warning(
+    "PAPER MODE ONLY — this app cannot connect a wallet, "
+    "sign transactions, or place real trades."
+)
+
+
+# ============================================================
+# SETTINGS SIDEBAR
+# ============================================================
+
 with st.sidebar:
-    st.title("⚙️ Bot Settings")
+    st.header("Strategy settings")
 
     with st.form("settings_form"):
 
-        st.subheader("Trading")
+        st.subheader("Discovery")
 
-        settings["starting_balance"] = st.number_input(
-            "Starting balance ($)",
-            min_value=100.0,
-            max_value=100000.0,
-            value=float(settings["starting_balance"])
+        new_launches = st.checkbox(
+            "Scan new launches",
+            value=st.session_state.bot_settings["new_launches"]
         )
 
-        settings["trade_size"] = st.number_input(
-            "Trade size ($)",
-            min_value=5.0,
-            max_value=10000.0,
-            value=float(settings["trade_size"])
+        trending_tokens = st.checkbox(
+            "Scan trending tokens",
+            value=st.session_state.bot_settings["trending_tokens"]
         )
 
-        settings["max_positions"] = st.number_input(
-            "Maximum open positions",
-            min_value=1,
-            max_value=20,
-            value=int(settings["max_positions"])
-        )
+        st.subheader("Entry filters")
 
-        st.subheader("Profit / Loss")
-
-        settings["take_profit"] = st.number_input(
-            "Take profit (%)",
-            min_value=1.0,
-            max_value=500.0,
-            value=float(settings["take_profit"])
-        )
-
-        settings["stop_loss"] = st.number_input(
-            "Stop loss (%)",
-            min_value=1.0,
-            max_value=90.0,
-            value=float(settings["stop_loss"])
-        )
-
-        settings["daily_loss_limit"] = st.number_input(
-            "Daily loss limit ($)",
-            min_value=1.0,
-            max_value=10000.0,
-            value=float(settings["daily_loss_limit"])
-        )
-
-        st.subheader("Token Filters")
-
-        settings["min_liquidity"] = st.number_input(
+        min_liquidity = st.number_input(
             "Minimum liquidity ($)",
             min_value=0.0,
-            max_value=100000000.0,
-            value=float(settings["min_liquidity"])
+            step=1000.0,
+            value=float(
+                st.session_state.bot_settings["min_liquidity"]
+            )
         )
 
-        settings["min_volume"] = st.number_input(
+        min_volume_5m = st.number_input(
             "Minimum 5-minute volume ($)",
             min_value=0.0,
-            max_value=100000000.0,
-            value=float(settings["min_volume"])
+            step=500.0,
+            value=float(
+                st.session_state.bot_settings["min_volume_5m"]
+            )
         )
 
-        settings["min_buys"] = st.number_input(
+        min_buys_5m = st.number_input(
             "Minimum 5-minute buys",
             min_value=0,
-            max_value=10000,
-            value=int(settings["min_buys"])
+            step=1,
+            value=int(
+                st.session_state.bot_settings["min_buys_5m"]
+            )
         )
 
-        settings["min_buy_ratio"] = st.slider(
+        min_buy_ratio = st.slider(
             "Minimum buy ratio (%)",
             min_value=0.0,
             max_value=100.0,
-            value=float(settings["min_buy_ratio"])
+            value=float(
+                st.session_state.bot_settings["min_buy_ratio"]
+            )
         )
 
-        settings["min_price_change"] = st.number_input(
+        min_change_5m = st.number_input(
             "Minimum 5-minute price change (%)",
-            min_value=-100.0,
-            max_value=1000.0,
-            value=float(settings["min_price_change"])
+            step=1.0,
+            value=float(
+                st.session_state.bot_settings["min_change_5m"]
+            )
         )
 
-        settings["max_price_change"] = st.number_input(
+        max_change_5m = st.number_input(
             "Maximum 5-minute price change (%)",
-            min_value=-100.0,
-            max_value=1000.0,
-            value=float(settings["max_price_change"])
+            step=5.0,
+            value=float(
+                st.session_state.bot_settings["max_change_5m"]
+            )
         )
 
-        settings["max_token_age"] = st.number_input(
+        max_token_age_hours = st.number_input(
             "Maximum new-token age (hours)",
+            min_value=1.0,
+            step=1.0,
+            value=float(
+                st.session_state.bot_settings["max_token_age_hours"]
+            )
+        )
+
+        st.subheader("Paper risk controls")
+
+        trade_size = st.number_input(
+            "Trade size ($)",
+            min_value=5.0,
+            step=5.0,
+            value=float(
+                st.session_state.bot_settings["trade_size"]
+            )
+        )
+
+        max_positions = st.number_input(
+            "Maximum open positions",
+            min_value=1,
+            max_value=20,
+            step=1,
+            value=int(
+                st.session_state.bot_settings["max_positions"]
+            )
+        )
+
+        take_profit_pct = st.number_input(
+            "Take profit (%)",
+            min_value=0.1,
+            step=1.0,
+            value=float(
+                st.session_state.bot_settings["take_profit_pct"]
+            )
+        )
+
+        stop_loss_pct = st.number_input(
+            "Stop loss (%)",
+            min_value=0.1,
+            step=1.0,
+            value=float(
+                st.session_state.bot_settings["stop_loss_pct"]
+            )
+        )
+
+        daily_loss_limit = st.number_input(
+            "Daily realized-loss limit ($)",
             min_value=0.0,
-            max_value=720.0,
-            value=float(settings["max_token_age"])
+            step=5.0,
+            value=float(
+                st.session_state.bot_settings["daily_loss_limit"]
+            )
         )
 
-        st.subheader("Scanner")
-
-        settings["new_launches"] = st.checkbox(
-            "Scan new launches",
-            value=bool(settings["new_launches"])
-        )
-
-        settings["trending_tokens"] = st.checkbox(
-            "Scan trending tokens",
-            value=bool(settings["trending_tokens"])
-        )
-
-        settings["scan_interval"] = st.number_input(
-            "Scan interval (seconds)",
-            min_value=10,
-            max_value=600,
-            value=int(settings["scan_interval"])
-        )
-
-        st.subheader("Simulated Costs")
-
-        settings["slippage"] = st.number_input(
-            "Slippage (%)",
+        slippage_pct = st.number_input(
+            "Simulated slippage (%)",
             min_value=0.0,
-            max_value=20.0,
-            value=float(settings["slippage"])
+            max_value=25.0,
+            step=0.1,
+            value=float(
+                st.session_state.bot_settings["slippage_pct"]
+            )
         )
 
-        settings["fee"] = st.number_input(
-            "Fee (%)",
+        fee_pct = st.number_input(
+            "Simulated fee per side (%)",
             min_value=0.0,
             max_value=10.0,
-            value=float(settings["fee"])
+            step=0.05,
+            value=float(
+                st.session_state.bot_settings["fee_pct"]
+            )
         )
 
-        apply = st.form_submit_button(
-            "SAVE ALL SETTINGS",
+        scan_interval = st.number_input(
+            "Scan interval (seconds)",
+            min_value=5,
+            max_value=300,
+            step=5,
+            value=int(
+                st.session_state.bot_settings["scan_interval"]
+            )
+        )
+
+        st.caption(
+            "Starting balance is set only when the paper "
+            "database is first created."
+        )
+
+        save_settings = st.form_submit_button(
+            "Save settings",
             use_container_width=True
         )
 
-    if apply:
-        st.session_state.bot_settings = settings.copy()
-        st.success("Settings saved and applied.")
+    if save_settings:
+        new_settings = {
+            "starting_balance": st.session_state.bot_settings[
+                "starting_balance"
+            ],
+            "trade_size": trade_size,
+            "max_positions": max_positions,
+            "take_profit_pct": take_profit_pct,
+            "stop_loss_pct": stop_loss_pct,
+            "daily_loss_limit": daily_loss_limit,
+            "min_liquidity": min_liquidity,
+            "min_volume_5m": min_volume_5m,
+            "min_buys_5m": min_buys_5m,
+            "min_buy_ratio": min_buy_ratio,
+            "min_change_5m": min_change_5m,
+            "max_change_5m": max_change_5m,
+            "max_token_age_hours": max_token_age_hours,
+            "scan_interval": scan_interval,
+            "slippage_pct": slippage_pct,
+            "fee_pct": fee_pct,
+            "new_launches": new_launches,
+            "trending_tokens": trending_tokens,
+        }
 
-    if st.button(
-        "RESTORE DEFAULT SETTINGS",
-        use_container_width=True
-    ):
-        st.session_state.bot_settings = DEFAULTS.copy()
-        st.rerun()
+        if min_change_5m > max_change_5m:
+            st.error(
+                "Minimum 5-minute change cannot be greater than maximum."
+            )
+        else:
+            st.session_state.bot_settings = new_settings.copy()
+            worker.set_settings(new_settings)
+            st.success(
+                "Settings saved. They apply on the next scan."
+            )
 
 
 # ============================================================
-# DASHBOARD
+# RUN / STOP CONTROLS
 # ============================================================
 
-settings = st.session_state.bot_settings.copy()
+left, right = st.columns(2)
 
-col1, col2 = st.columns(2)
-
-with col1:
+with left:
     if st.button(
         "▶ RUN BOT",
         type="primary",
         use_container_width=True
     ):
+        worker.set_settings(st.session_state.bot_settings)
         worker.start()
 
-with col2:
+with right:
     if st.button(
-        "■ STOP BOT",
+        "■ STOP",
         use_container_width=True
     ):
         worker.stop()
 
-if worker.status == "Running":
-    st.success("🟢 BOT RUNNING")
-else:
-    st.error("🔴 BOT STOPPED")
 
-st.write(worker.last_message)
-
-if worker.last_scan:
-    st.caption("Last scan: " + worker.last_scan)
+# ============================================================
+# LIVE STATUS
+# ============================================================
 
 st_autorefresh(
-    interval=3000,
-    key="refresh"
+    interval=4000,
+    key="dashboard_refresh"
 )
 
-# ============================================================
-# PORTFOLIO
-# ============================================================
+state = worker.snapshot()
 
-account = get_account()
-positions = get_positions()
+if state["status"] == "Running":
+    st.success("🟢 RUNNING — scanner is active")
 
-addresses = [p["address"] for p in positions]
+elif state["status"] == "Stopping":
+    st.warning("🟠 STOPPING — waiting for current request")
 
-pair_map = (
-    fetch_pairs(addresses)
-    if addresses else {}
-)
-
-equity = account["cash"]
-unrealized = 0.0
-position_rows = []
-
-for position in positions:
-    pair = pair_map.get(position["address"])
-
-    try:
-        price = (
-            float(pair.get("priceUsd"))
-            if pair else position["entry"]
-        )
-    except (ValueError, TypeError, AttributeError):
-        price = position["entry"]
-
-    value = position["quantity"] * price
-    pnl = value - position["cost"]
-
-    equity += value
-    unrealized += pnl
-
-    position_rows.append({
-        "Token": position["symbol"],
-        "Entry": position["entry"],
-        "Current Price": price,
-        "Invested": position["cost"],
-        "Value": value,
-        "P/L": pnl,
-        "Strategy": position["strategy"]
-    })
-
-realized = sum(
-    trade["pnl"]
-    for trade in get_trades()
-    if trade["action"] == "SELL"
-)
-
-m1, m2 = st.columns(2)
-
-m1.metric("Virtual Cash", f"${account['cash']:,.2f}")
-m2.metric("Estimated Equity", f"${equity:,.2f}")
-
-m3, m4 = st.columns(2)
-
-m3.metric("Realized P/L (recent history)", f"${realized:+,.2f}")
-m4.metric("Unrealized P/L", f"${unrealized:+,.2f}")
-
-st.subheader("Open Positions")
-
-if position_rows:
-    st.dataframe(
-        position_rows,
-        use_container_width=True,
-        hide_index=True
-    )
 else:
-    st.info("No open positions.")
+    st.info("⚪ STOPPED — press RUN BOT to start")
+
+st.caption(state["last_message"])
+
+if state["last_scan"]:
+    st.caption(
+        "Last scan (UTC): "
+        + state["last_scan"].replace("T", " ")[:19]
+    )
+
 
 # ============================================================
-# SCANNER RESULTS
+# PORTFOLIO / PROFIT AND LOSS
 # ============================================================
 
-st.subheader("Scanner Results")
+positions_for_marks = get_positions()
 
-with worker.lock:
-    scanner_rows = list(worker.last_rows)
+mark_addresses = [
+    p["address"] for p in positions_for_marks
+]
+
+mark_pairs = (
+    fetch_pairs(mark_addresses)
+    if mark_addresses else {}
+)
+
+account, positions, equity, values = portfolio(mark_pairs)
+
+unrealized = sum(
+    values.get(
+        p["address"],
+        (p["entry"], p["cost"], 0)
+    )[2]
+    for p in positions
+)
+
+realized_today = float(account["realized_today"])
+
+st.subheader("Performance")
+
+a, b, c, d = st.columns(4)
+
+a.metric(
+    "Virtual equity",
+    f"${equity:,.2f}"
+)
+
+b.metric(
+    "Available cash",
+    f"${account['cash']:,.2f}"
+)
+
+c.metric(
+    "Unrealized P/L",
+    f"${unrealized:+,.2f}"
+)
+
+d.metric(
+    "Realized P/L today",
+    f"${realized_today:+,.2f}"
+)
+
+
+# ============================================================
+# OPEN PAPER POSITIONS
+# ============================================================
+
+st.subheader("Open paper positions")
+
+if positions:
+    for position in positions:
+
+        price, value, pnl = values.get(
+            position["address"],
+            (
+                position["entry"],
+                position["cost"],
+                0.0
+            )
+        )
+
+        with st.container(border=True):
+
+            x, y = st.columns([2, 1])
+
+            x.markdown(
+                f"**{position['symbol']}** · "
+                f"{position['strategy']}"
+            )
+
+            y.metric(
+                "Position P/L",
+                f"${pnl:+,.2f}"
+            )
+
+            st.write(
+                f"Entry: ${position['entry']:.10g} · "
+                f"Current: ${price:.10g}"
+            )
+
+            st.write(
+                f"Position value: ${value:,.2f} · "
+                f"Cost: ${position['cost']:,.2f}"
+            )
+
+            st.caption(position["address"])
+
+else:
+    st.info(
+        "No open paper positions yet. "
+        "Start the bot to scan for candidates."
+    )
+
+
+# ============================================================
+# LATEST SCANNER RESULTS
+# ============================================================
+
+st.subheader("Latest scanner results")
+
+scanner_rows = state.get("last_rows", [])
 
 if scanner_rows:
     st.dataframe(
@@ -993,33 +1092,43 @@ if scanner_rows:
         hide_index=True
     )
 else:
-    st.info("Run the bot to see scanner results.")
+    st.caption(
+        "No scan results yet. Press RUN BOT and wait "
+        "for the first scan."
+    )
+
 
 # ============================================================
-# TRADE HISTORY
+# PAPER TRADE HISTORY
 # ============================================================
 
-st.subheader("Trade History")
+st.subheader("Paper trade history")
 
-trades = get_trades()
+trades = get_trades(100)
 
 if trades:
     st.dataframe(
         [{
-            "Time": t["time"][:19].replace("T", " "),
-            "Action": t["action"],
-            "Token": t["symbol"],
-            "Price": t["price"],
-            "P/L": t["pnl"],
-            "Reason": t["reason"]
-        } for t in trades],
+            "Time (UTC)": trade["time"][:19].replace("T", " "),
+            "Action": trade["action"],
+            "Token": trade["symbol"],
+            "Price": trade["price"],
+            "P/L": trade["pnl"],
+            "Reason": trade["reason"],
+        } for trade in trades],
         use_container_width=True,
         hide_index=True
     )
+
 else:
-    st.info("No trades yet.")
+    st.caption(
+        "Simulated buys and sells will appear here."
+    )
+
 
 st.caption(
-    "All trading is simulated. DexScreener data may be delayed or incomplete. "
-    "Simulated fills and P/L do not guarantee real-world results."
+    "Market data: DexScreener public endpoints. "
+    "Data can be delayed, incomplete, manipulated, or unavailable. "
+    "Paper fills, slippage, and fees are estimates; "
+    "results do not predict real trading outcomes."
 )
