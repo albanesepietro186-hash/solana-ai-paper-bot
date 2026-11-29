@@ -1,53 +1,50 @@
-# Solana AI Paper-Trading Bot (starter)
 
-A mobile-friendly Streamlit dashboard that simulates a Solana token strategy using public DexScreener market data.
+# Solana Paper-Trading Bot
 
-## Safety and scope
+A mobile-friendly Solana token scanner and paper-trading dashboard.
 
-- **Paper trading only.**
-- No wallet connection, private keys, transaction signing, or live swaps.
-- No real money is used.
-- This version uses transparent heuristic scoring, **not ChatGPT or another AI model**.
-- DexScreener discovery endpoints are not a complete Pump.fun launch feed.
-- Market data can be delayed, incomplete, manipulated, or unavailable.
-- Simulated fills, fees, and slippage are approximations and do not predict real execution.
+## Features
 
-## Files
+- Automatic token discovery using DexScreener public data
+- Simulated buying and selling
+- 24-hour post-sale cooldown by default
+- Liquidity and volume filters
+- Transaction activity and buying-pressure filters
+- Take-profit and stop-loss controls
+- Daily loss protection
+- Open positions and trade history
+- Mobile-friendly Streamlit dashboard
 
-- `app.py` — dashboard, scanner, paper positions, and simulated trade history.
-- `requirements.txt` — Python dependencies.
+## Installation
 
-## Run locally
+Install dependencies:
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
+```
+
+Run the app:
+
+```bash
 streamlit run app.py
 ```
 
-## Deploy
+## Deployment
 
-1. Create a **private** GitHub repository.
-2. Upload `app.py`, `requirements.txt`, and `README.md` to the repository root.
-3. Sign in to Streamlit Community Cloud at https://share.streamlit.io/.
-4. Create an app, select your repository and branch, and set the main file to `app.py`.
-5. Deploy, then open the provided URL in Safari on your iPhone.
-6. In Safari, use Share → Add to Home Screen if you want an app-like shortcut.
+Deploy through Streamlit Community Cloud.
 
-## Important hosting limitations
+Main file:
 
-The worker runs inside the Streamlit app process. A host sleep, restart, redeploy, or process shutdown stops the bot. The SQLite database may be ephemeral on hosted environments, so trade history and balances may not survive a restart. This is a starter/testing setup, not reliable unattended infrastructure.
+```text
+app.py
+```
 
-## Strategy defaults
+## Safety
 
-- Virtual starting balance: $1,000
-- Simulated trade size: $50
-- Maximum open positions: 2
-- Take profit: +20%
-- Stop loss: -10%
-- Daily realized-loss limit: $30
-- Scan interval: about 30 seconds
-- Estimated cost assumptions: 0.1% fee and 1% slippage per side
+This project is paper-trading only.
 
-These are example paper-testing parameters, not investment recommendations.
+It does not connect to a wallet, handle private keys, sign transactions, or execute live swaps.
+
+The strategy uses market-data heuristics, not ChatGPT AI.
+
+Market data and simulated execution may be inaccurate. Hosting restarts may stop the bot and may result in loss of SQLite data.
