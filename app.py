@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from contextlib import contextmanager
 
 # ============================================================
-# CONFIGURATION
+# APP CONFIG
 # ============================================================
 
 st.set_page_config(
@@ -38,12 +38,13 @@ DEFAULTS = {
     "slippage_percent": 1.0,
 }
 
-DEX_PROFILE_URL = "https://api.dexscreener.com/token-profiles/latest/v1"
-DEX_BOOST_URL = "https://api.dexscreener.com/token-boosts/top/v1"
-DEX_PAIRS_URL = "https://api.dexscreener.com/token-pairs/v1/solana/{}"
+PROFILE_URL = "https://api.dexscreener.com/token-profiles/latest/v1"
+BOOST_URL = "https://api.dexscreener.com/token-boosts/top/v1"
+PAIRS_URL = "https://api.dexscreener.com/token-pairs/v1/solana/{}"
+
 
 # ============================================================
-# DATABASE
+# DATABASE AND AUTOMATIC MIGRATIONS
 # ============================================================
 
 @contextmanager
@@ -51,10 +52,26 @@ def db_connection():
     conn = sqlite3.connect(DB_FILE, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout=30000")
         yield conn
         conn.commit()
     finally:
         conn.close()
+
+
+def add_missing_columns(conn, table, columns):
+    existing = {
+        row["name"]
+        for row in conn.execute(
+            f"PRAGMA table_info({table})"
+        ).fetchall()
+    }
+
+    for name, definition in columns.items():
+        if name not in existing:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
+            )
 
 
 def init_db():
@@ -62,28 +79,28 @@ def init_db():
         conn.execute("""
             CREATE TABLE IF NOT EXISTS account (
                 id INTEGER PRIMARY KEY,
-                cash REAL NOT NULL
+                cash REAL NOT NULL DEFAULT 1000
             )
         """)
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS account_meta (
                 id INTEGER PRIMARY KEY,
-                starting_balance REAL NOT NULL
+                starting_balance REAL NOT NULL DEFAULT 1000
             )
         """)
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS positions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                token_address TEXT UNIQUE NOT NULL,
+                token_address TEXT UNIQUE,
                 symbol TEXT,
-                quantity REAL NOT NULL,
-                invested REAL NOT NULL,
-                entry_price REAL NOT NULL,
-                current_price REAL NOT NULL,
+                quantity REAL DEFAULT 0,
+                invested REAL DEFAULT 0,
+                entry_price REAL DEFAULT 0,
+                current_price REAL DEFAULT 0,
                 score REAL DEFAULT 0,
-                opened_at REAL NOT NULL
+                opened_at REAL DEFAULT 0
             )
         """)
 
@@ -93,12 +110,12 @@ def init_db():
                 token_address TEXT,
                 symbol TEXT,
                 side TEXT,
-                price REAL,
-                quantity REAL,
-                amount REAL,
+                price REAL DEFAULT 0,
+                quantity REAL DEFAULT 0,
+                amount REAL DEFAULT 0,
                 pnl REAL DEFAULT 0,
                 reason TEXT,
-                timestamp REAL
+                timestamp REAL DEFAULT 0
             )
         """)
 
@@ -109,16 +126,90 @@ def init_db():
             )
         """)
 
-        conn.execute(
-            "INSERT OR IGNORE INTO account (id, cash) VALUES (1, ?)",
-            (DEFAULTS["starting_balance"],)
-        )
+        # Upgrade older account tables.
+        add_missing_columns(conn, "account", {
+            "cash": "REAL DEFAULT 1000"
+        })
 
-        conn.execute(
-            "INSERT OR IGNORE INTO account_meta (id, starting_balance) VALUES (1, ?)",
-            (DEFAULTS["starting_balance"],)
-        )
+        # Upgrade older position tables.
+        add_missing_columns(conn, "positions", {
+            "token_address": "TEXT",
+            "symbol": "TEXT",
+            "quantity": "REAL DEFAULT 0",
+            "invested": "REAL DEFAULT 0",
+            "entry_price": "REAL DEFAULT 0",
+            "current_price": "REAL DEFAULT 0",
+            "score": "REAL DEFAULT 0",
+            "opened_at": "REAL DEFAULT 0",
+        })
 
+        # Upgrade older trade tables. This fixes the missing
+        # 'side' column that caused the KeyError.
+        add_missing_columns(conn, "trades", {
+            "token_address": "TEXT",
+            "symbol": "TEXT",
+            "side": "TEXT",
+            "price": "REAL DEFAULT 0",
+            "quantity": "REAL DEFAULT 0",
+            "amount": "REAL DEFAULT 0",
+            "pnl": "REAL DEFAULT 0",
+            "reason": "TEXT",
+            "timestamp": "REAL DEFAULT 0",
+        })
+
+        # If an older version used another name for trade direction,
+        # copy it into the new side column.
+        trade_columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(trades)"
+            ).fetchall()
+        }
+
+        for old_name in (
+            "action",
+            "type",
+            "trade_type",
+            "transaction_type"
+        ):
+            if old_name in trade_columns:
+                conn.execute(f"""
+                    UPDATE trades
+                    SET side = UPPER({old_name})
+                    WHERE side IS NULL OR side = ''
+                """)
+                break
+
+        # Normalize common older trade labels.
+        conn.execute("""
+            UPDATE trades
+            SET side = 'BUY'
+            WHERE UPPER(COALESCE(side, '')) IN ('PURCHASE', 'BOUGHT')
+        """)
+
+        conn.execute("""
+            UPDATE trades
+            SET side = 'SELL'
+            WHERE UPPER(COALESCE(side, '')) IN ('SOLD', 'SALE')
+        """)
+
+        conn.execute("""
+            INSERT OR IGNORE INTO account (id, cash)
+            VALUES (1, ?)
+        """, (DEFAULTS["starting_balance"],))
+
+        conn.execute("""
+            INSERT OR IGNORE INTO account_meta (id, starting_balance)
+            VALUES (1, ?)
+        """, (DEFAULTS["starting_balance"],))
+
+
+init_db()
+
+
+# ============================================================
+# DATABASE HELPERS
+# ============================================================
 
 def get_cash():
     with db_connection() as conn:
@@ -128,20 +219,12 @@ def get_cash():
         return float(row["cash"]) if row else 0.0
 
 
-def set_cash(value):
-    with db_connection() as conn:
-        conn.execute(
-            "UPDATE account SET cash=? WHERE id=1",
-            (float(value),)
-        )
-
-
 def get_starting_balance():
     with db_connection() as conn:
         row = conn.execute(
             "SELECT starting_balance FROM account_meta WHERE id=1"
         ).fetchone()
-        return float(row["starting_balance"]) if row else DEFAULTS["starting_balance"]
+        return float(row["starting_balance"]) if row else 1000.0
 
 
 def get_positions():
@@ -155,29 +238,9 @@ def get_positions():
 def get_trades():
     with db_connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM trades ORDER BY timestamp DESC"
+            "SELECT * FROM trades ORDER BY timestamp DESC, id DESC"
         ).fetchall()
         return [dict(row) for row in rows]
-
-
-def get_cooldown(token_address):
-    with db_connection() as conn:
-        row = conn.execute(
-            "SELECT expires_at FROM cooldowns WHERE token_address=?",
-            (token_address,)
-        ).fetchone()
-
-        if not row:
-            return False
-
-        if float(row["expires_at"]) <= time.time():
-            conn.execute(
-                "DELETE FROM cooldowns WHERE token_address=?",
-                (token_address,)
-            )
-            return False
-
-        return True
 
 
 def reset_account(balance):
@@ -195,34 +258,63 @@ def reset_account(balance):
         )
 
 
-init_db()
+def get_open_position_count():
+    with db_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM positions"
+        ).fetchone()
+        return int(row["total"])
+
+
+def is_in_cooldown(address):
+    with db_connection() as conn:
+        row = conn.execute(
+            "SELECT expires_at FROM cooldowns WHERE token_address=?",
+            (address,)
+        ).fetchone()
+
+        if not row:
+            return False
+
+        if float(row["expires_at"] or 0) <= time.time():
+            conn.execute(
+                "DELETE FROM cooldowns WHERE token_address=?",
+                (address,)
+            )
+            return False
+
+        return True
+
 
 # ============================================================
-# DATA HELPERS
+# GENERAL HELPERS
 # ============================================================
 
-def safe_float(value, default=0.0):
+def number(value, default=0.0):
     try:
-        if value is None:
-            return default
-        return float(value)
+        return float(value) if value is not None else default
     except (TypeError, ValueError):
         return default
 
 
-def utc_time(timestamp):
+def utc_label(timestamp):
     if not timestamp:
         return "Never"
+
     return datetime.fromtimestamp(
         timestamp, timezone.utc
     ).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def get_pair_data(token_address):
+# ============================================================
+# DEXSCREENER DATA
+# ============================================================
+
+def fetch_pair(address):
     try:
         response = requests.get(
-            DEX_PAIRS_URL.format(token_address),
-            timeout=10
+            PAIRS_URL.format(address),
+            timeout=12
         )
 
         if response.status_code != 200:
@@ -230,31 +322,31 @@ def get_pair_data(token_address):
 
         pairs = response.json()
 
-        if not isinstance(pairs, list) or not pairs:
+        if not isinstance(pairs, list):
             return None
 
-        solana_pairs = [
-            pair for pair in pairs
-            if pair.get("chainId") == "solana"
+        pairs = [
+            p for p in pairs
+            if p.get("chainId") == "solana"
         ]
 
-        if not solana_pairs:
+        if not pairs:
             return None
 
-        solana_pairs.sort(
-            key=lambda p: safe_float(
+        pairs.sort(
+            key=lambda p: number(
                 (p.get("liquidity") or {}).get("usd")
             ),
             reverse=True
         )
 
-        return solana_pairs[0]
+        return pairs[0]
 
     except Exception:
         return None
 
 
-def parse_token(pair):
+def parse_pair(pair):
     if not pair:
         return None
 
@@ -265,51 +357,39 @@ def parse_token(pair):
     liquidity = pair.get("liquidity") or {}
     price_change = pair.get("priceChange") or {}
 
-    buys = safe_float(m5.get("buys"))
-    sells = safe_float(m5.get("sells"))
-    total_transactions = buys + sells
+    buys = number(m5.get("buys"))
+    sells = number(m5.get("sells"))
+    total = buys + sells
 
-    buy_ratio = (
-        (buys / total_transactions) * 100
-        if total_transactions > 0
-        else 0
-    )
+    buy_ratio = buys / total * 100 if total else 0
 
     return {
         "address": base.get("address", ""),
         "symbol": base.get("symbol", "UNKNOWN"),
-        "price": safe_float(pair.get("priceUsd")),
-        "liquidity": safe_float(liquidity.get("usd")),
-        "volume": safe_float(volume.get("m5")),
-        "transactions": int(total_transactions),
-        "buys": int(buys),
-        "sells": int(sells),
+        "price": number(pair.get("priceUsd")),
+        "liquidity": number(liquidity.get("usd")),
+        "volume": number(volume.get("m5")),
+        "transactions": int(total),
         "buy_ratio": buy_ratio,
-        "price_change": safe_float(price_change.get("m5")),
-        "pair_url": pair.get("url", ""),
+        "price_change": number(price_change.get("m5")),
+        "url": pair.get("url", ""),
     }
 
-
-# ============================================================
-# TOKEN DISCOVERY
-# ============================================================
 
 def discover_tokens(heartbeat=None):
     addresses = set()
     errors = []
 
-    sources = [
-        ("profiles", DEX_PROFILE_URL),
-        ("boosts", DEX_BOOST_URL),
-    ]
-
-    for source_name, url in sources:
+    for label, url in (
+        ("Token profiles", PROFILE_URL),
+        ("Top boosts", BOOST_URL),
+    ):
         try:
-            response = requests.get(url, timeout=10)
+            response = requests.get(url, timeout=12)
 
             if response.status_code != 200:
                 errors.append(
-                    f"{source_name}: HTTP {response.status_code}"
+                    f"{label}: HTTP {response.status_code}"
                 )
                 continue
 
@@ -323,23 +403,19 @@ def discover_tokens(heartbeat=None):
                             addresses.add(address)
 
         except Exception as exc:
-            errors.append(f"{source_name}: {str(exc)[:100]}")
+            errors.append(f"{label}: {str(exc)[:120]}")
 
     tokens = []
 
-    # Limit requests per scan to avoid excessive API calls.
-    for index, address in enumerate(list(addresses)[:40]):
+    for address in list(addresses)[:40]:
         if heartbeat:
             heartbeat()
 
-        pair = get_pair_data(address)
-        token = parse_token(pair)
+        pair = fetch_pair(address)
+        token = parse_pair(pair)
 
         if token and token["address"] and token["price"] > 0:
             tokens.append(token)
-
-        if index % 5 == 0:
-            time.sleep(0.1)
 
     return tokens, errors
 
@@ -349,13 +425,6 @@ def discover_tokens(heartbeat=None):
 # ============================================================
 
 def score_token(token):
-    """
-    Score is calculated from liquidity, volume, transactions,
-    buy ratio, and short-term price movement.
-
-    This score is used as an actual minimum-score buying filter.
-    """
-
     liquidity_score = min(
         token["liquidity"] / 50000 * 25,
         25
@@ -378,7 +447,6 @@ def score_token(token):
 
     change = token["price_change"]
 
-    # Give the highest momentum score to moderate positive movement.
     if change <= 0:
         momentum_score = max(0, 7.5 + change * 0.5)
     elif change <= 10:
@@ -388,7 +456,7 @@ def score_token(token):
 
     momentum_score = min(momentum_score, 15)
 
-    total = (
+    score = (
         liquidity_score
         + volume_score
         + transaction_score
@@ -396,7 +464,7 @@ def score_token(token):
         + momentum_score
     )
 
-    return round(max(0, min(total, 100)), 1)
+    return round(max(0, min(score, 100)), 1)
 
 
 # ============================================================
@@ -408,52 +476,47 @@ def rejection_reasons(token, settings, score):
 
     if token["liquidity"] < settings["min_liquidity"]:
         reasons.append(
-            f"Liquidity too low (${token['liquidity']:,.0f})"
+            f"Liquidity ${token['liquidity']:,.0f} "
+            f"is below ${settings['min_liquidity']:,.0f}"
         )
 
     if token["volume"] < settings["min_volume"]:
         reasons.append(
-            f"5m volume too low (${token['volume']:,.0f})"
+            f"5m volume ${token['volume']:,.0f} "
+            f"is below ${settings['min_volume']:,.0f}"
         )
 
     if token["transactions"] < settings["min_transactions"]:
         reasons.append(
-            f"Transactions too low ({token['transactions']})"
+            f"Transactions {token['transactions']} "
+            f"is below {settings['min_transactions']}"
         )
 
     if token["buy_ratio"] < settings["min_buy_ratio"]:
         reasons.append(
-            f"Buy ratio too low ({token['buy_ratio']:.1f}%)"
+            f"Buy ratio {token['buy_ratio']:.1f}% "
+            f"is below {settings['min_buy_ratio']}%"
         )
 
-    # Existing price movement filter.
     if token["price_change"] > 15:
-        reasons.append("5m price increase too high")
+        reasons.append("5m price increase is above 15%")
 
     if token["price_change"] < -10:
-        reasons.append("5m price decrease too large")
+        reasons.append("5m price decrease is below -10%")
 
-    # IMPORTANT: Display Score is a real buying filter.
+    # REAL DISPLAY SCORE FILTER:
     if score < settings["min_score"]:
         reasons.append(
-            f"Score too low ({score}/100; minimum "
-            f"{settings['min_score']})"
+            f"Display Score {score}/100 is below "
+            f"the minimum {settings['min_score']}/100"
         )
 
     return reasons
 
 
 # ============================================================
-# PAPER TRADING
+# PAPER BUY AND SELL
 # ============================================================
-
-def get_open_position_count():
-    with db_connection() as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) AS total FROM positions"
-        ).fetchone()
-        return int(row["total"])
-
 
 def paper_buy(token, settings, score):
     address = token["address"]
@@ -461,7 +524,7 @@ def paper_buy(token, settings, score):
     if get_open_position_count() >= settings["max_positions"]:
         return False, "Maximum open positions reached"
 
-    if get_cooldown(address):
+    if is_in_cooldown(address):
         return False, "Token is in cooldown"
 
     with db_connection() as conn:
@@ -473,18 +536,19 @@ def paper_buy(token, settings, score):
         if existing:
             return False, "Already holding this token"
 
-        cash_row = conn.execute(
+        row = conn.execute(
             "SELECT cash FROM account WHERE id=1"
         ).fetchone()
 
-        cash = float(cash_row["cash"])
+        cash = float(row["cash"])
 
         amount = float(settings["trade_amount"])
-        costs = amount * (
-            settings["fee_percent"] + settings["slippage_percent"]
+        cost_percent = (
+            settings["fee_percent"]
+            + settings["slippage_percent"]
         ) / 100
 
-        total_cost = amount + costs
+        total_cost = amount * (1 + cost_percent)
 
         if cash < total_cost:
             return False, "Not enough virtual cash"
@@ -495,7 +559,6 @@ def paper_buy(token, settings, score):
             return False, "Invalid token price"
 
         quantity = amount / price
-        invested = total_cost
 
         conn.execute(
             "UPDATE account SET cash=? WHERE id=1",
@@ -512,7 +575,7 @@ def paper_buy(token, settings, score):
             address,
             token["symbol"],
             quantity,
-            invested,
+            total_cost,
             price,
             price,
             score,
@@ -531,7 +594,7 @@ def paper_buy(token, settings, score):
             price,
             quantity,
             total_cost,
-            f"Score {score}/100",
+            f"Paper buy | Display Score {score}/100",
             time.time()
         ))
 
@@ -542,34 +605,32 @@ def paper_sell(position, current_price, settings, reason):
     quantity = float(position["quantity"])
     invested = float(position["invested"])
 
-    gross_proceeds = quantity * current_price
+    gross = quantity * current_price
 
-    costs = gross_proceeds * (
-        settings["fee_percent"] + settings["slippage_percent"]
+    cost_percent = (
+        settings["fee_percent"]
+        + settings["slippage_percent"]
     ) / 100
 
-    net_proceeds = gross_proceeds - costs
-    pnl = net_proceeds - invested
+    exit_costs = gross * cost_percent
+    proceeds = gross - exit_costs
+    pnl = proceeds - invested
 
     with db_connection() as conn:
-        cash_row = conn.execute(
+        row = conn.execute(
             "SELECT cash FROM account WHERE id=1"
         ).fetchone()
 
-        cash = float(cash_row["cash"])
+        cash = float(row["cash"])
 
         conn.execute(
             "UPDATE account SET cash=? WHERE id=1",
-            (cash + net_proceeds,)
+            (cash + proceeds,)
         )
 
         conn.execute(
             "DELETE FROM positions WHERE id=?",
             (position["id"],)
-        )
-
-        cooldown_expiry = (
-            time.time() + settings["cooldown_hours"] * 3600
         )
 
         conn.execute("""
@@ -579,7 +640,7 @@ def paper_sell(position, current_price, settings, reason):
             VALUES (?, ?)
         """, (
             position["token_address"],
-            cooldown_expiry
+            time.time() + settings["cooldown_hours"] * 3600
         ))
 
         conn.execute("""
@@ -593,7 +654,7 @@ def paper_sell(position, current_price, settings, reason):
             position["symbol"],
             current_price,
             quantity,
-            net_proceeds,
+            proceeds,
             pnl,
             reason,
             time.time()
@@ -603,140 +664,22 @@ def paper_sell(position, current_price, settings, reason):
 
 
 # ============================================================
-# P/L AND ACCOUNT METRICS
-# ============================================================
-
-def calculate_metrics(settings):
-    cash = get_cash()
-    starting_balance = get_starting_balance()
-    positions = get_positions()
-    trades = get_trades()
-
-    realized_pnl = sum(
-        float(t["pnl"])
-        for t in trades
-        if t["side"] == "SELL"
-    )
-
-    gross_market_value = 0.0
-    estimated_exit_costs = 0.0
-    unrealized_pnl = 0.0
-
-    for position in positions:
-        market_value = (
-            float(position["quantity"])
-            * float(position["current_price"])
-        )
-
-        exit_costs = market_value * (
-            settings["fee_percent"] + settings["slippage_percent"]
-        ) / 100
-
-        net_market_value = market_value - exit_costs
-
-        gross_market_value += market_value
-        estimated_exit_costs += exit_costs
-
-        unrealized_pnl += (
-            net_market_value - float(position["invested"])
-        )
-
-    estimated_equity = (
-        cash + gross_market_value - estimated_exit_costs
-    )
-
-    total_pnl = realized_pnl + unrealized_pnl
-
-    pnl_percent = (
-        (total_pnl / starting_balance) * 100
-        if starting_balance > 0
-        else 0
-    )
-
-    closed_trades = [
-        t for t in trades if t["side"] == "SELL"
-    ]
-
-    wins = [
-        t for t in closed_trades
-        if float(t["pnl"]) > 0
-    ]
-
-    win_rate = (
-        len(wins) / len(closed_trades) * 100
-        if closed_trades
-        else 0
-    )
-
-    return {
-        "cash": cash,
-        "starting_balance": starting_balance,
-        "market_value": gross_market_value,
-        "estimated_equity": estimated_equity,
-        "realized_pnl": realized_pnl,
-        "unrealized_pnl": unrealized_pnl,
-        "total_pnl": total_pnl,
-        "pnl_percent": pnl_percent,
-        "open_positions": len(positions),
-        "closed_trades": len(closed_trades),
-        "win_rate": win_rate,
-    }
-
-
-def daily_loss_hit(settings):
-    today_start = datetime.now(timezone.utc).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    ).timestamp()
-
-    with db_connection() as conn:
-        row = conn.execute("""
-            SELECT COALESCE(SUM(pnl), 0) AS pnl
-            FROM trades
-            WHERE side='SELL' AND timestamp >= ?
-        """, (today_start,)).fetchone()
-
-    realized_today = float(row["pnl"])
-
-    unrealized_today = 0.0
-
-    for position in get_positions():
-        market_value = (
-            float(position["quantity"])
-            * float(position["current_price"])
-        )
-
-        exit_costs = market_value * (
-            settings["fee_percent"] + settings["slippage_percent"]
-        ) / 100
-
-        unrealized_today += (
-            market_value
-            - exit_costs
-            - float(position["invested"])
-        )
-
-    total_today = realized_today + unrealized_today
-
-    return total_today <= -abs(settings["daily_loss_limit"])
-
-
-# ============================================================
-# UPDATE OPEN POSITIONS
+# POSITION UPDATES
 # ============================================================
 
 def update_positions(settings, heartbeat=None):
-    results = []
+    messages = []
 
     for position in get_positions():
         if heartbeat:
             heartbeat()
 
-        pair = get_pair_data(position["token_address"])
-        token = parse_token(pair)
+        pair = fetch_pair(position["token_address"])
+        token = parse_pair(pair)
 
         if not token or token["price"] <= 0:
-            results.append(
-                f"{position['symbol']}: unable to refresh price"
+            messages.append(
+                f"{position['symbol']}: price unavailable"
             )
             continue
 
@@ -747,44 +690,154 @@ def update_positions(settings, heartbeat=None):
                 UPDATE positions
                 SET current_price=?
                 WHERE id=?
-            """, (
-                current_price,
-                position["id"]
-            ))
+            """, (current_price, position["id"]))
 
-        entry_price = float(position["entry_price"])
+        entry = float(position["entry_price"])
 
-        change_percent = (
-            (current_price - entry_price) / entry_price
-        ) * 100 if entry_price > 0 else 0
+        change = (
+            (current_price - entry) / entry * 100
+            if entry > 0 else 0
+        )
 
-        if change_percent >= settings["take_profit"]:
+        if change >= settings["take_profit"]:
             pnl = paper_sell(
                 position,
                 current_price,
                 settings,
                 "Take profit"
             )
-            results.append(
-                f"{position['symbol']}: take profit, P/L ${pnl:.2f}"
+            messages.append(
+                f"{position['symbol']}: take profit, P/L ${pnl:+.2f}"
             )
 
-        elif change_percent <= -abs(settings["stop_loss"]):
+        elif change <= -abs(settings["stop_loss"]):
             pnl = paper_sell(
                 position,
                 current_price,
                 settings,
                 "Stop loss"
             )
-            results.append(
-                f"{position['symbol']}: stop loss, P/L ${pnl:.2f}"
+            messages.append(
+                f"{position['symbol']}: stop loss, P/L ${pnl:+.2f}"
             )
 
-    return results
+    return messages
 
 
 # ============================================================
-# SCAN ENGINE
+# P/L CALCULATIONS
+# ============================================================
+
+def calculate_metrics(settings):
+    cash = get_cash()
+    starting = get_starting_balance()
+    positions = get_positions()
+    trades = get_trades()
+
+    realized = sum(
+        number(t.get("pnl"))
+        for t in trades
+        if str(t.get("side") or "").upper() == "SELL"
+    )
+
+    market_value = 0.0
+    exit_costs = 0.0
+    unrealized = 0.0
+
+    for p in positions:
+        value = (
+            number(p.get("quantity"))
+            * number(p.get("current_price"))
+        )
+
+        costs = value * (
+            settings["fee_percent"]
+            + settings["slippage_percent"]
+        ) / 100
+
+        market_value += value
+        exit_costs += costs
+        unrealized += (
+            value - costs - number(p.get("invested"))
+        )
+
+    equity = cash + market_value - exit_costs
+    total_pnl = realized + unrealized
+
+    pnl_percent = (
+        total_pnl / starting * 100
+        if starting > 0 else 0
+    )
+
+    closed = [
+        t for t in trades
+        if str(t.get("side") or "").upper() == "SELL"
+    ]
+
+    wins = [
+        t for t in closed
+        if number(t.get("pnl")) > 0
+    ]
+
+    win_rate = (
+        len(wins) / len(closed) * 100
+        if closed else 0
+    )
+
+    return {
+        "cash": cash,
+        "starting_balance": starting,
+        "market_value": market_value,
+        "equity": equity,
+        "realized": realized,
+        "unrealized": unrealized,
+        "total_pnl": total_pnl,
+        "pnl_percent": pnl_percent,
+        "open_positions": len(positions),
+        "closed_trades": len(closed),
+        "win_rate": win_rate,
+    }
+
+
+def daily_loss_hit(settings):
+    day_start = datetime.now(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ).timestamp()
+
+    with db_connection() as conn:
+        row = conn.execute("""
+            SELECT COALESCE(SUM(pnl), 0) AS pnl
+            FROM trades
+            WHERE UPPER(COALESCE(side, ''))='SELL'
+            AND timestamp >= ?
+        """, (day_start,)).fetchone()
+
+    realized_today = number(row["pnl"])
+    unrealized_today = 0.0
+
+    for p in get_positions():
+        value = (
+            number(p.get("quantity"))
+            * number(p.get("current_price"))
+        )
+
+        costs = value * (
+            settings["fee_percent"]
+            + settings["slippage_percent"]
+        ) / 100
+
+        unrealized_today += (
+            value - costs - number(p.get("invested"))
+        )
+
+    return (
+        realized_today + unrealized_today
+        <= -abs(settings["daily_loss_limit"])
+    )
+
+
+# ============================================================
+# SCANNER
 # ============================================================
 
 def run_scan(settings, heartbeat=None):
@@ -793,7 +846,7 @@ def run_scan(settings, heartbeat=None):
         "passed": 0,
         "bought": 0,
         "rejected": 0,
-        "rejections": [],
+        "rows": [],
         "buys": [],
         "position_updates": [],
         "errors": [],
@@ -806,11 +859,10 @@ def run_scan(settings, heartbeat=None):
         )
 
         tokens, errors = discover_tokens(heartbeat)
-
         result["errors"] = errors
         result["found"] = len(tokens)
 
-        loss_limit_hit = daily_loss_hit(settings)
+        loss_limit_reached = daily_loss_hit(settings)
 
         for token in tokens:
             if heartbeat:
@@ -821,31 +873,31 @@ def run_scan(settings, heartbeat=None):
                 token, settings, score
             )
 
-            token_row = {
+            row = {
                 "Symbol": token["symbol"],
                 "Score": score,
                 "Liquidity": token["liquidity"],
                 "5m Volume": token["volume"],
                 "Transactions": token["transactions"],
-                "Buy Ratio": token["buy_ratio"],
+                "Buy Ratio %": round(token["buy_ratio"], 1),
                 "5m Change %": token["price_change"],
                 "Result": "",
                 "Reason": "",
             }
 
             if reasons:
-                token_row["Result"] = "REJECTED"
-                token_row["Reason"] = "; ".join(reasons)
+                row["Result"] = "REJECTED"
+                row["Reason"] = "; ".join(reasons)
                 result["rejected"] += 1
-                result["rejections"].append(token_row)
+                result["rows"].append(row)
                 continue
 
             result["passed"] += 1
 
-            if loss_limit_hit:
-                token_row["Result"] = "NOT BOUGHT"
-                token_row["Reason"] = "Daily loss limit reached"
-                result["rejections"].append(token_row)
+            if loss_limit_reached:
+                row["Result"] = "NOT BOUGHT"
+                row["Reason"] = "Daily loss limit reached"
+                result["rows"].append(row)
                 continue
 
             success, message = paper_buy(
@@ -855,14 +907,15 @@ def run_scan(settings, heartbeat=None):
             if success:
                 result["bought"] += 1
                 result["buys"].append(
-                    f"{token['symbol']} bought | Score {score}/100"
+                    f"{token['symbol']} | Score {score}/100"
                 )
-                token_row["Result"] = "BOUGHT"
-                token_row["Reason"] = message
+                row["Result"] = "BOUGHT"
+                row["Reason"] = message
             else:
-                token_row["Result"] = "NOT BOUGHT"
-                token_row["Reason"] = message
-                result["rejections"].append(token_row)
+                row["Result"] = "NOT BOUGHT"
+                row["Reason"] = message
+
+            result["rows"].append(row)
 
         result["message"] = (
             f"Scan complete: {result['found']} found, "
@@ -872,7 +925,7 @@ def run_scan(settings, heartbeat=None):
 
     except Exception as exc:
         result["errors"].append(str(exc))
-        result["message"] = f"Scan error: {str(exc)}"
+        result["message"] = f"Scan failed: {str(exc)}"
 
     return result
 
@@ -886,16 +939,14 @@ class BotController:
     def __init__(self):
         self.lock = threading.RLock()
         self.running = False
-        self.thread = None
         self.stop_event = threading.Event()
-
+        self.thread = None
         self.settings = DEFAULTS.copy()
 
         self.last_scan_started = None
         self.last_scan_completed = None
         self.last_heartbeat = None
         self.next_scan_at = None
-
         self.last_result = None
         self.last_error = None
 
@@ -949,20 +1000,20 @@ class BotController:
                 if not self.running:
                     break
 
-                settings = self.settings.copy()
+                current_settings = self.settings.copy()
                 self.last_scan_started = time.time()
                 self.last_heartbeat = time.time()
 
             try:
                 result = run_scan(
-                    settings,
+                    current_settings,
                     heartbeat=self.heartbeat
                 )
 
                 with self.lock:
+                    self.last_result = result
                     self.last_scan_completed = time.time()
                     self.last_heartbeat = time.time()
-                    self.last_result = result
                     self.last_error = None
 
             except Exception as exc:
@@ -979,10 +1030,8 @@ class BotController:
                     5,
                     int(self.settings["scan_seconds"])
                 )
-
                 self.next_scan_at = time.time() + delay
 
-            # Wait in small intervals so STOP responds quickly.
             for _ in range(delay):
                 if self.stop_event.is_set():
                     break
@@ -996,7 +1045,7 @@ class BotController:
 
 
 # ============================================================
-# STREAMLIT SESSION CONTROLLER
+# STREAMLIT CONTROLLER
 # ============================================================
 
 if "bot_controller" not in st.session_state:
@@ -1004,15 +1053,13 @@ if "bot_controller" not in st.session_state:
 
 bot = st.session_state.bot_controller
 
+
 # ============================================================
 # SIDEBAR SETTINGS
 # ============================================================
 
 st.sidebar.title("⚙️ Bot Settings")
-
-st.sidebar.caption(
-    "Changes take effect when you press APPLY SETTINGS."
-)
+st.sidebar.caption("Paper trading configuration")
 
 starting_balance = st.sidebar.number_input(
     "Starting virtual balance ($)",
@@ -1034,40 +1081,35 @@ max_positions = st.sidebar.number_input(
     "Maximum open positions",
     min_value=1,
     max_value=20,
-    value=int(DEFAULTS["max_positions"]),
-    step=1
+    value=int(DEFAULTS["max_positions"])
 )
 
 take_profit = st.sidebar.number_input(
     "Take profit (%)",
     min_value=1.0,
     max_value=500.0,
-    value=float(DEFAULTS["take_profit"]),
-    step=1.0
+    value=float(DEFAULTS["take_profit"])
 )
 
 stop_loss = st.sidebar.number_input(
     "Stop loss (%)",
     min_value=1.0,
     max_value=100.0,
-    value=float(DEFAULTS["stop_loss"]),
-    step=1.0
+    value=float(DEFAULTS["stop_loss"])
 )
 
 daily_loss_limit = st.sidebar.number_input(
     "Daily loss limit ($)",
     min_value=1.0,
     max_value=10000.0,
-    value=float(DEFAULTS["daily_loss_limit"]),
-    step=5.0
+    value=float(DEFAULTS["daily_loss_limit"])
 )
 
 cooldown_hours = st.sidebar.number_input(
     "Cooldown (hours)",
     min_value=0,
     max_value=720,
-    value=int(DEFAULTS["cooldown_hours"]),
-    step=1
+    value=int(DEFAULTS["cooldown_hours"])
 )
 
 st.sidebar.divider()
@@ -1090,8 +1132,7 @@ min_volume = st.sidebar.number_input(
 min_transactions = st.sidebar.number_input(
     "Minimum 5m transactions",
     min_value=0,
-    value=int(DEFAULTS["min_transactions"]),
-    step=1
+    value=int(DEFAULTS["min_transactions"])
 )
 
 min_buy_ratio = st.sidebar.slider(
@@ -1106,7 +1147,7 @@ min_score = st.sidebar.slider(
     min_value=0,
     max_value=100,
     value=int(DEFAULTS["min_score"]),
-    help="Tokens below this score will NOT be purchased."
+    help="Tokens below this score cannot be purchased."
 )
 
 st.sidebar.divider()
@@ -1154,19 +1195,19 @@ settings = {
     "slippage_percent": slippage_percent,
 }
 
+
 # ============================================================
-# HEADER AND CONTROLS
+# HEADER AND BOT CONTROLS
 # ============================================================
 
 st.title("🤖 Solana Memecoin Paper Trading Bot")
-
 st.caption(
-    "Simulated trading dashboard — no real cryptocurrency transactions."
+    "Simulated trading only. No wallet connection or real transactions."
 )
 
 snapshot = bot.snapshot()
 
-status_col, scan_col, next_col = st.columns(3)
+status_col, last_col, next_col = st.columns(3)
 
 with status_col:
     if not snapshot["running"]:
@@ -1179,19 +1220,19 @@ with status_col:
     else:
         st.success("🟢 BOT RUNNING")
 
-with scan_col:
+with last_col:
     st.metric(
         "Last completed scan",
-        utc_time(snapshot["last_scan_completed"])
+        utc_label(snapshot["last_scan_completed"])
     )
 
 with next_col:
     if snapshot["next_scan_at"] and snapshot["running"]:
-        seconds_left = max(
+        remaining = max(
             0,
             int(snapshot["next_scan_at"] - time.time())
         )
-        st.metric("Next scan in", f"{seconds_left}s")
+        st.metric("Next scan in", f"{remaining} seconds")
     else:
         st.metric("Next scan in", "—")
 
@@ -1222,90 +1263,65 @@ with apply_col:
         use_container_width=True
     ):
         bot.apply_settings(settings)
-        st.success("Settings applied.")
+        st.success("Settings applied to the running bot.")
 
 st.divider()
 
+
 # ============================================================
-# PERFORMANCE DASHBOARD
+# PERFORMANCE / P&L
 # ============================================================
+
+st.subheader("📊 Performance Dashboard")
 
 metrics = calculate_metrics(settings)
 
-st.subheader("📊 Performance")
+p1, p2, p3, p4 = st.columns(4)
 
-pnl_color = (
-    "normal"
+p1.metric(
+    "Total P/L",
+    f"${metrics['total_pnl']:+,.2f}",
+    f"{metrics['pnl_percent']:+.2f}%"
 )
 
-pnl_col1, pnl_col2, pnl_col3, pnl_col4 = st.columns(4)
+p2.metric(
+    "Realized P/L",
+    f"${metrics['realized']:+,.2f}"
+)
 
-with pnl_col1:
-    st.metric(
-        "Total P/L",
-        f"${metrics['total_pnl']:+,.2f}",
-        f"{metrics['pnl_percent']:+.2f}%"
-    )
+p3.metric(
+    "Unrealized P/L",
+    f"${metrics['unrealized']:+,.2f}"
+)
 
-with pnl_col2:
-    st.metric(
-        "Realized P/L",
-        f"${metrics['realized_pnl']:+,.2f}"
-    )
+p4.metric(
+    "Estimated equity",
+    f"${metrics['equity']:,.2f}"
+)
 
-with pnl_col3:
-    st.metric(
-        "Unrealized P/L",
-        f"${metrics['unrealized_pnl']:+,.2f}"
-    )
+p5, p6, p7, p8 = st.columns(4)
 
-with pnl_col4:
-    st.metric(
-        "Estimated equity",
-        f"${metrics['estimated_equity']:,.2f}"
-    )
-
-cash_col, market_col, positions_col, win_col = st.columns(4)
-
-with cash_col:
-    st.metric(
-        "Virtual cash",
-        f"${metrics['cash']:,.2f}"
-    )
-
-with market_col:
-    st.metric(
-        "Open position value",
-        f"${metrics['market_value']:,.2f}"
-    )
-
-with positions_col:
-    st.metric(
-        "Open positions",
-        metrics["open_positions"]
-    )
-
-with win_col:
-    st.metric(
-        "Win rate",
-        f"{metrics['win_rate']:.1f}%"
-    )
+p5.metric("Virtual cash", f"${metrics['cash']:,.2f}")
+p6.metric("Open position value", f"${metrics['market_value']:,.2f}")
+p7.metric("Open positions", metrics["open_positions"])
+p8.metric("Win rate", f"{metrics['win_rate']:.1f}%")
 
 st.caption(
-    "Estimated equity includes estimated exit fees and slippage. "
-    "Unrealized P/L changes as token prices update."
+    "P/L is simulated. Estimated equity includes estimated exit costs. "
+    "Unrealized P/L changes when the scanner refreshes token prices."
 )
 
 st.divider()
+
 
 # ============================================================
 # SCAN RESULTS
 # ============================================================
 
+st.subheader("🔎 Scanner Results")
+
 snapshot = bot.snapshot()
 last_result = snapshot["last_result"]
-
-st.subheader("🔎 Scanner Results")
 
 if last_result:
     a, b, c, d = st.columns(4)
@@ -1318,7 +1334,7 @@ if last_result:
     st.info(last_result["message"])
 
     if last_result["buys"]:
-        st.success("Recent paper buys")
+        st.success("Paper buys")
         for item in last_result["buys"]:
             st.write("•", item)
 
@@ -1327,15 +1343,10 @@ if last_result:
         for item in last_result["position_updates"]:
             st.write("•", item)
 
-    if last_result["rejections"]:
-        st.subheader("Rejected / Not Bought Tokens")
-
-        rejected_df = pd.DataFrame(
-            last_result["rejections"]
-        )
-
+    if last_result["rows"]:
+        st.subheader("Token Filter Results")
         st.dataframe(
-            rejected_df,
+            pd.DataFrame(last_result["rows"]),
             use_container_width=True,
             hide_index=True
         )
@@ -1346,14 +1357,13 @@ if last_result:
                 st.warning(error)
 
 else:
-    st.info(
-        "No scan has completed yet. Press RUN BOT to start."
-    )
+    st.info("No scan completed yet. Press RUN BOT to begin.")
 
 if snapshot["last_error"]:
     st.error(snapshot["last_error"])
 
 st.divider()
+
 
 # ============================================================
 # OPEN POSITIONS
@@ -1364,44 +1374,41 @@ st.subheader("📈 Open Positions")
 positions = get_positions()
 
 if positions:
-    position_rows = []
+    rows = []
 
-    for position in positions:
-        entry = float(position["entry_price"])
-        current = float(position["current_price"])
-        quantity = float(position["quantity"])
+    for p in positions:
+        entry = number(p.get("entry_price"))
+        current = number(p.get("current_price"))
+        quantity = number(p.get("quantity"))
+        invested = number(p.get("invested"))
 
-        market_value = current * quantity
+        market_value = quantity * current
 
-        change = (
-            ((current - entry) / entry) * 100
-            if entry > 0
-            else 0
-        )
-
-        estimated_costs = market_value * (
-            settings["fee_percent"] + settings["slippage_percent"]
+        costs = market_value * (
+            settings["fee_percent"]
+            + settings["slippage_percent"]
         ) / 100
 
-        estimated_pnl = (
-            market_value
-            - estimated_costs
-            - float(position["invested"])
+        estimated_pnl = market_value - costs - invested
+
+        change = (
+            (current - entry) / entry * 100
+            if entry > 0 else 0
         )
 
-        position_rows.append({
-            "Token": position["symbol"],
+        rows.append({
+            "Token": p.get("symbol"),
             "Entry Price": entry,
             "Current Price": current,
-            "Change %": change,
-            "Estimated P/L": estimated_pnl,
-            "Score": position["score"],
-            "Invested": position["invested"],
-            "Opened": utc_time(position["opened_at"]),
+            "Change %": round(change, 2),
+            "Estimated P/L": round(estimated_pnl, 2),
+            "Display Score": p.get("score"),
+            "Invested": invested,
+            "Opened": utc_label(p.get("opened_at")),
         })
 
     st.dataframe(
-        pd.DataFrame(position_rows),
+        pd.DataFrame(rows),
         use_container_width=True,
         hide_index=True
     )
@@ -1410,6 +1417,7 @@ else:
     st.info("No open positions.")
 
 st.divider()
+
 
 # ============================================================
 # TRADE HISTORY
@@ -1420,43 +1428,43 @@ st.subheader("📜 Trade History")
 trades = get_trades()
 
 if trades:
-    trade_rows = []
+    rows = []
 
-    for trade in trades:
-        trade_rows.append({
-            "Time": utc_time(trade["timestamp"]),
-            "Token": trade["symbol"],
-            "Side": trade["side"],
-            "Price": trade["price"],
-            "Quantity": trade["quantity"],
-            "Amount": trade["amount"],
-            "P/L": trade["pnl"],
-            "Reason": trade["reason"],
+    for t in trades:
+        rows.append({
+            "Time": utc_label(t.get("timestamp")),
+            "Token": t.get("symbol"),
+            "Side": t.get("side") or "UNKNOWN",
+            "Price": number(t.get("price")),
+            "Quantity": number(t.get("quantity")),
+            "Amount": number(t.get("amount")),
+            "P/L": number(t.get("pnl")),
+            "Reason": t.get("reason") or "",
         })
 
     st.dataframe(
-        pd.DataFrame(trade_rows),
+        pd.DataFrame(rows),
         use_container_width=True,
         hide_index=True
     )
 
 else:
-    st.info("No trades have been made yet.")
+    st.info("No trades recorded yet.")
 
 st.divider()
 
+
 # ============================================================
-# ACCOUNT RESET
+# RESET PAPER ACCOUNT
 # ============================================================
 
 with st.expander("⚠️ Reset paper trading account"):
     st.warning(
-        "This permanently clears the current virtual positions "
-        "and trade history in this app's database."
+        "This clears open positions, trade history, and cooldowns."
     )
 
     confirm_reset = st.checkbox(
-        "I understand that this will erase my paper trading history."
+        "I understand this will erase my paper trading history."
     )
 
     if st.button(
@@ -1467,27 +1475,25 @@ with st.expander("⚠️ Reset paper trading account"):
         st.success("Paper account reset.")
         st.rerun()
 
-st.divider()
 
 # ============================================================
 # ACTIVE SETTINGS
 # ============================================================
 
 with st.expander("View active bot settings"):
-    active_settings = bot.snapshot()["settings"]
+    st.json(bot.snapshot()["settings"])
 
-    st.json(active_settings)
+
+# ============================================================
+# FOOTER AND REFRESH
+# ============================================================
 
 st.caption(
-    "Paper trading only. DexScreener data can be delayed or unavailable. "
-    "Streamlit Cloud may sleep or restart, so this is not an "
-    "always-on trading service. P/L is simulated and does not predict "
-    "real trading results."
+    "Paper trading only. Market data is supplied by DexScreener and "
+    "may be delayed, incomplete, or unavailable. Streamlit Cloud may "
+    "sleep or restart; this app is not an always-on service. "
+    "Simulated results do not predict real trading performance."
 )
-
-# ============================================================
-# AUTO REFRESH
-# ============================================================
 
 if bot.snapshot()["running"]:
     time.sleep(3)
